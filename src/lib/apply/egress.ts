@@ -1,12 +1,20 @@
 import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { BlockList, isIP } from "node:net";
 import type { BrowserContext } from "playwright-core";
 
 // The apply browser loads arbitrary third-party job pages, but the container
 // can also reach the host (Ollama, macengine via host.docker.internal) and the
 // tailnet. Keep those pages from turning the browser into a pivot onto them:
-// any request to a loopback, private, link-local or CGNAT (Tailscale) address,
-// or to an internal-only hostname, is aborted.
+// any request we intercept to a loopback, private, link-local or CGNAT
+// (Tailscale) address, or to an internal-only hostname, is aborted.
+//
+// Known gaps, where a page can still reach those addresses:
+// - Redirects: playwright-core 1.49 never routes a redirected request, so only
+//   the first URL of a chain is checked. Fulfilling a validated 3xx from the
+//   handler wouldn't help: the hop it triggers isn't routed either.
+// - WebSockets opened in a Web Worker: routeWebSocket patches the page's
+//   WebSocket with an init script, which doesn't run in workers.
+// Closing them needs filtering outside Playwright (a proxy or firewall).
 
 const BLOCKED_HOSTNAMES = new Set([
   "localhost",
@@ -14,10 +22,6 @@ const BLOCKED_HOSTNAMES = new Set([
   "gateway.docker.internal",
 ]);
 const BLOCKED_SUFFIXES = [".localhost", ".internal", ".local", ".ts.net"];
-
-function ipv4ToInt(ip: string): number {
-  return ip.split(".").reduce((n, octet) => (n << 8) + Number(octet), 0) >>> 0;
-}
 
 const PRIVATE_V4: Array<[string, number]> = [
   ["0.0.0.0", 8],
@@ -32,27 +36,28 @@ const PRIVATE_V4: Array<[string, number]> = [
   ["224.0.0.0", 3], // multicast + reserved
 ];
 
+const PRIVATE_V6: Array<[string, number]> = [
+  ["::", 96], // unspecified, loopback and deprecated IPv4-compatible
+  ["fc00::", 7], // unique local
+  ["fe80::", 10], // link-local
+  ["ff00::", 8], // multicast
+];
+
+const privateAddresses = new BlockList();
+for (const [base, bits] of PRIVATE_V4) {
+  privateAddresses.addSubnet(base, bits, "ipv4");
+  // The same range as IPv4-mapped and NAT64 IPv6.
+  privateAddresses.addSubnet(`::ffff:${base}`, 96 + bits, "ipv6");
+  privateAddresses.addSubnet(`64:ff9b::${base}`, 96 + bits, "ipv6");
+}
+for (const [base, bits] of PRIVATE_V6) {
+  privateAddresses.addSubnet(base, bits, "ipv6");
+}
+
 export function isPrivateAddress(ip: string): boolean {
-  if (isIP(ip) === 4) {
-    const n = ipv4ToInt(ip);
-    return PRIVATE_V4.some(([base, bits]) => {
-      const mask = (~0 << (32 - bits)) >>> 0;
-      return (n & mask) === (ipv4ToInt(base) & mask);
-    });
-  }
-  if (isIP(ip) === 6) {
-    const v6 = ip.toLowerCase();
-    const mapped = v6.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) return isPrivateAddress(mapped[1]);
-    return (
-      v6 === "::" ||
-      v6 === "::1" ||
-      /^f[cd]/.test(v6) || // fc00::/7 unique local
-      /^fe[89ab]/.test(v6) || // fe80::/10 link-local
-      v6.startsWith("ff") // multicast
-    );
-  }
-  return false;
+  const family = isIP(ip);
+  if (!family) return false;
+  return privateAddresses.check(ip, family === 4 ? "ipv4" : "ipv6");
 }
 
 export async function isBlockedUrl(url: string): Promise<boolean> {
@@ -65,7 +70,10 @@ export async function isBlockedUrl(url: string): Promise<boolean> {
   if (!["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) {
     return false;
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const host = parsed.hostname
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "")
+    .toLowerCase();
   if (
     BLOCKED_HOSTNAMES.has(host) ||
     BLOCKED_SUFFIXES.some((suffix) => host.endsWith(suffix))
@@ -74,11 +82,11 @@ export async function isBlockedUrl(url: string): Promise<boolean> {
   }
   if (isIP(host)) return isPrivateAddress(host);
   try {
-    const addresses = await lookup(host, { all: true });
+    const addresses = await lookup(parsed.hostname, { all: true });
     return addresses.some(({ address }) => isPrivateAddress(address));
   } catch {
-    // Unresolvable here means Chromium can't reach it either.
-    return false;
+    // Fail closed: Chromium may resolve a name that we couldn't.
+    return true;
   }
 }
 
