@@ -8,12 +8,18 @@ import type { BrowserContext } from "playwright-core";
 // any request we intercept to a loopback, private, link-local or CGNAT
 // (Tailscale) address, or to an internal-only hostname, is aborted.
 //
-// Known gaps, where a page can still reach those addresses:
+// This is best-effort, not a boundary. Known ways past it:
 // - Redirects: playwright-core 1.49 never routes a redirected request, so only
 //   the first URL of a chain is checked. Fulfilling a validated 3xx from the
-//   handler wouldn't help: the hop it triggers isn't routed either.
-// - WebSockets opened in a Web Worker: routeWebSocket patches the page's
-//   WebSocket with an init script, which doesn't run in workers.
+//   handler wouldn't help: the hop it triggers isn't routed either. Routing
+//   also makes Playwright answer CORS preflights itself, so a redirected
+//   request can carry methods and headers the browser would have stopped.
+// - Speculation-rules prefetch isn't routed.
+// - Workers: routeWebSocket doesn't reach WebSockets in any worker, and a
+//   SharedWorker's fetches aren't routed either.
+// - WebSocket mock: a page can call the mock's own connect method.
+// - Sandboxed iframes: a request sent as the frame loads can beat the route.
+// - DNS rebinding: Chromium resolves the name again after we check it.
 // Closing them needs filtering outside Playwright (a proxy or firewall).
 
 const BLOCKED_HOSTNAMES = new Set([
