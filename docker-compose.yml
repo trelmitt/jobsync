@@ -7,7 +7,7 @@ services:
       dockerfile: Dockerfile
     container_name: jobsync_app
     ports:
-      - "3737:3737"
+      - "127.0.0.1:3737:3737"
     # Secrets (AUTH_SECRET, ENCRYPTION_KEY, PARTNER_SESSION_SECRET,
     # PARTNER_PIN_HASH, iMessage config) load literally from this gitignored
     # file — env_file is not interpolated, so the bcrypt hash's $ needs no escaping.
